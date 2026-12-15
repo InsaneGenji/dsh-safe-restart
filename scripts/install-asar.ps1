@@ -126,13 +126,81 @@ try {
 try { Remove-Item -LiteralPath $Staged -Force -ErrorAction SilentlyContinue } catch {}
 
 # 4) relaunch so the tray item shows up immediately
+#
+# NOTE: this script is launched via WMI, so it runs in Session 0 (service session)
+# with no interactive desktop. Starting a GUI app from Session 0 is silently
+# swallowed - no error, no success, not even a "relaunch failed" line in the log.
+# So try several approaches, most reliable first:
+#   1. let explorer.exe launch it (explorer lives in the user session)
+#   2. one-shot schtasks run as the logged-on user, interactive
+#   3. plain Start-Process (works when this script runs inside a user session)
 if (-not $NoRelaunch -and (Test-Path $Exe)) {
-  try {
-    Start-Process -FilePath $Exe
-    Log 'DSH relaunched'
-  } catch {
-    Log ('relaunch failed: ' + $_.Exception.Message)
+  # Remember the PIDs that existed before we try to start anything. A "success"
+  # only counts when a PID shows up that was not in this set - checking the
+  # process NAME alone is wrong: while the old process is still dying, the name
+  # query keeps returning true and the script reports success without ever
+  # having started a new instance.
+  $before = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+  Log ('before relaunch PIDs: [' + ($before -join ',') + ']')
+
+  # give the old process a moment to actually disappear (children included)
+  for ($i = 0; $i -lt 20; $i++) {
+    if (@(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue).Count -eq 0) { break }
+    Start-Sleep -Milliseconds 1000
   }
+  $left = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+  if ($left.Count -gt 0) { Log ('warn: ' + $left.Count + ' DSH process(es) still present after 20s: [' + (($left | ForEach-Object { $_.Id }) -join ',') + ']') }
+
+  function Test-NewPid {
+    $now = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    $fresh = @($now | Where-Object { $before -notcontains $_ })
+    return ($fresh.Count -gt 0)
+  }
+
+  $launched = $false
+
+  try {
+    Start-Process -FilePath "$env:WINDIR\explorer.exe" -ArgumentList ('"' + $Exe + '"')
+    for ($i = 0; $i -lt 15; $i++) {
+      Start-Sleep -Milliseconds 1000
+      if (Test-NewPid) { $launched = $true; break }
+    }
+    Log ('via explorer: ' + $launched)
+  } catch {
+    Log ('explorer relaunch failed: ' + $_.Exception.Message)
+  }
+
+  if (-not $launched) {
+    try {
+      $taskName = 'DSH-Relaunch-' + $PID
+      $action = '"' + $Exe + '"'
+      schtasks /create /tn $taskName /tr $action /sc once /st 00:00 /f /it 2>&1 | ForEach-Object { Log ('  schtasks: ' + $_) }
+      schtasks /run /tn $taskName 2>&1 | ForEach-Object { Log ('  schtasks run: ' + $_) }
+      for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 1000
+        if (Test-NewPid) { $launched = $true; break }
+      }
+      schtasks /delete /tn $taskName /f 2>&1 | ForEach-Object { Log ('  schtasks del: ' + $_) }
+      Log ('via schtasks: ' + $launched)
+    } catch {
+      Log ('schtasks relaunch failed: ' + $_.Exception.Message)
+    }
+  }
+
+  if (-not $launched) {
+    try {
+      Start-Process -FilePath $Exe
+      for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 1000
+        if (Test-NewPid) { $launched = $true; break }
+      }
+      Log ('via Start-Process: ' + $launched)
+    } catch {
+      Log ('Start-Process relaunch failed: ' + $_.Exception.Message)
+    }
+  }
+
+  if ($launched) { Log 'DSH relaunched' } else { Log 'DSH relaunch SKIPPED - open DSH manually' }
 }
 Write-State 'done' ''
 Log 'done'
