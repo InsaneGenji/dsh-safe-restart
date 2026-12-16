@@ -1,5 +1,23 @@
 # 变更记录
 
+## 0.3.1 —— 修：Electron 里根本读不到 app.asar
+
+0.3.0 在打包态机器上从没真正打过补丁：宿主的插件进程跑在 Electron 的 `ELECTRON_RUN_AS_NODE` 里，Electron 给 `node:fs` 打了 asar 补丁——文件名以 `.asar` 结尾时会被当成「归档目录」解析，于是 `open`/`stat` 拿到的不是归档本体：
+
+```
+node:fs open app.asar  -> ENOENT, not found in D:\...\resources\app.asar
+node:fs stat app.asar  -> { isFile: false, size: 0 }
+original-fs open       -> ok（原始字节 04000000）
+```
+
+结果：启动时读 asar 直接失败，日志里一串 `boot failed: 读 asar 失败 ... ENOENT`，补丁打不上、托盘没「重启」项。
+
+**修法**
+
+- 新增 `lib/raw-fs.js`：用 `createRequire(import.meta.url)('original-fs')` 拿 Electron 内置、未被 asar 拦截的原始 fs；拿不到（纯 Node 测试/独立运行）自动回退 `node:fs`。
+- `lib/asar.js` 与 `lib/index.js` 的 fs 全部改走 `raw-fs`，asar 的读、写、校验、备份、改名、暂存、探测可写性都按真实字节走。
+- 纯 Node 下行为与之前一致（回退 node:fs），原有目录布局逻辑不受影响。
+
 ## 0.3.0 —— 全自动、无 UI
 
 用户已经不需要（也不应该）点任何按钮了。打补丁、排队、退出后替换、撤销，全部由插件在启动时自动完成；设置页整页删掉，浏览器半部只剩一个空 bundle（`dsh.client` 要求必须有，才留的）。
@@ -75,3 +93,4 @@
 - 启动时自动检测并重打补丁（应对客户端升级覆盖 `main.js`）。
 - 写盘前备份 + `node --check` 语法校验，失败保持原文件不动。
 - 设置页「安全重启」：状态、路径、备份、打补丁 / 撤销 / 重新检测、日志。
+
